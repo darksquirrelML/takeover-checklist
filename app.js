@@ -1,6 +1,6 @@
 /* Take-over Checklist: offline phone app. All data stays in this phone's storage (IndexedDB). */
 'use strict';
-const APP_VERSION = '1.0.0';
+const APP_VERSION = '1.1.0';
 const NS = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
 const NS_R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
 const BAD_CONDITIONS = ['Missing', 'Not working', 'Poor'];
@@ -9,11 +9,11 @@ const PHOTO_MAX = 1600, PHOTO_QUALITY = 0.7;
 const PART_LIMIT = 120 * 1024 * 1024; // split photo zips at about 120 MB
 
 /* ---------------- storage ---------------- */
-let _db;
+let _db, _dbName = 'takeover-checklist';
 function openDb() {
   if (_db) return Promise.resolve(_db);
   return new Promise((res, rej) => {
-    const r = indexedDB.open('takeover-checklist', 1);
+    const r = indexedDB.open(_dbName, 1);
     r.onupgradeneeded = () => {
       const d = r.result;
       d.createObjectStore('meta');
@@ -55,8 +55,77 @@ const esc = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, c => ({ '&': '
 const blank = (v) => v === undefined || v === null || v === '';
 const key = (sheet, row) => sheet + '!' + row;
 
+/* ---------------- several checklists: one database each ---------------- */
+const REG_KEY = 'tc.projects', CUR_KEY = 'tc.current', DEFAULT_DB = 'takeover-checklist';
+function regList() { try { return JSON.parse(localStorage.getItem(REG_KEY)) || []; } catch (e) { return []; } }
+function regSave(list) { try { localStorage.setItem(REG_KEY, JSON.stringify(list)); } catch (e) { /* ignore */ } }
+function regCurrent() { const l = regList(); return l.find(p => p.db === _dbName) || { id: 'p0', db: _dbName, title: '' }; }
+async function initRegistry() {
+  const list = regList();
+  if (!list.some(p => p.db === DEFAULT_DB)) list.unshift({ id: 'p0', db: DEFAULT_DB, title: '' });
+  try { // recover any checklist databases missing from the list
+    if (indexedDB.databases) for (const d of await indexedDB.databases()) {
+      if (d.name && d.name.startsWith(DEFAULT_DB + '-') && !list.some(p => p.db === d.name)) list.push({ id: d.name.slice(DEFAULT_DB.length + 1), db: d.name, title: '' });
+    }
+  } catch (e) { /* ignore */ }
+  regSave(list);
+  let cur = null; try { cur = localStorage.getItem(CUR_KEY); } catch (e) { /* ignore */ }
+  const p = list.find(x => x.id === cur) || list[0];
+  _dbName = p.db;
+}
+async function switchProject(id) {
+  const p = regList().find(x => x.id === id);
+  if (!p) return;
+  if (_db) { _db.close(); _db = null; }
+  _dbName = p.db;
+  try { localStorage.setItem(CUR_KEY, p.id); } catch (e) { /* ignore */ }
+  S.filter = {}; S.search = {};
+  S.settings = { lastBackup: null, changes: 0, uncheckedOnly: false };
+  await loadState();
+}
+function newProject() {
+  const id = 'c' + Date.now().toString(36);
+  const list = regList(); const p = { id, db: DEFAULT_DB + '-' + id, title: '' };
+  list.push(p); regSave(list); return p;
+}
+async function removeProject(id) {
+  const list = regList(); const p = list.find(x => x.id === id);
+  if (!p) return;
+  if (p.db === _dbName && _db) { _db.close(); _db = null; }
+  if (p.db === DEFAULT_DB) { // keep the first database, just empty it
+    const keep = _dbName; _dbName = DEFAULT_DB;
+    for (const st of ['entries', 'photos', 'log', 'meta']) await dbClear(st);
+    if (_db) { _db.close(); _db = null; } _dbName = keep;
+    p.title = ''; regSave(list);
+  } else {
+    await new Promise(res => { const r = indexedDB.deleteDatabase(p.db); r.onsuccess = r.onerror = r.onblocked = () => res(); });
+    regSave(list.filter(x => x !== p));
+  }
+}
+function projectTitle(p, model) {
+  return p.title || (model && model.fileName ? model.fileName.replace(/\.xlsx$/i, '') : '') || 'Empty checklist';
+}
+async function peekModel(p) { // read another checklist's name and progress without switching
+  return new Promise(res => {
+    const r = indexedDB.open(p.db, 1);
+    r.onupgradeneeded = () => { const d = r.result; d.createObjectStore('meta'); d.createObjectStore('entries', { keyPath: 'k' }); d.createObjectStore('photos', { keyPath: 'name' }); d.createObjectStore('log', { keyPath: 'id' }); };
+    r.onsuccess = () => {
+      const d = r.result; const t = d.transaction(['meta', 'entries'], 'readonly');
+      const out = {};
+      t.objectStore('meta').get('model').onsuccess = e => { const m = e.target.result; out.fileName = m && m.fileName; out.loaded = !!m; };
+      t.objectStore('entries').count().onsuccess = e => { out.entries = e.target.result; };
+      t.oncomplete = () => { d.close(); res(out); }; t.onerror = () => { d.close(); res(out); };
+    };
+    r.onerror = () => res({});
+  });
+}
+
 async function loadState() {
   S.model = await dbGet('meta', 'model') || null;
+  if (S.model && S.model.v !== 2) { // saved by an older version: read the master again with the new reader
+    const buf = await dbGet('meta', 'master');
+    if (buf) { const m = await parseMaster(buf); m.fileName = S.model.fileName; S.model = m; await dbPut('meta', m, 'model'); }
+  }
   const st = await dbGet('meta', 'settings');
   if (st) Object.assign(S.settings, st);
   S.entries = new Map((await dbAll('entries')).map(e => [e.k, e]));
@@ -113,7 +182,13 @@ function isUsed(sh, row) { // spare rows that have been taken into use
   const e = S.entries.get(key(sh.name, row));
   return !!(e && e.f && e.f._added);
 }
-function rowsOf(sh) { return sh.items.concat(sh.spares.filter(r => isUsed(sh, r))); }
+function extraRows(sh) { // rows added past the end of a sheet that had no spare rows
+  const out = [];
+  for (const e of S.entries.values()) if (e.sheet === sh.name && e.f && e.f._added && e.row > sh.maxRow) out.push(e.row);
+  return out.sort((a, b) => a - b);
+}
+function rowsOf(sh) { return sh.items.concat(sh.spares.filter(r => isUsed(sh, r)), extraRows(sh)); }
+function rowExists(sh, r) { return (r in sh.rows) || isUsed(sh, r); }
 
 /* ---------------- result logic (same as the Excel formulas) ---------------- */
 function areaResult(sh, row) {
@@ -199,13 +274,78 @@ function cellValue(c, sst) {
   if (v && v.textContent !== '') { const n = Number(v.textContent); return isNaN(n) ? v.textContent : n; }
   return '';
 }
+/* Canonical columns: the app works with the T741 layout's column letters internally.
+   Each sheet's real columns are found by their header labels and mapped to these. */
+const CANON = {
+  area: [
+    ['H', /actual|found|counted/], ['I', /variance|difference/], ['J', /condition/], ['K', /^result|^status/],
+    ['L', /photo/], ['M', /remark|comment|note/], ['A', /^(ref|ref\.? ?no\.?|item ref|item no\.?|s\/?n|s\/no|no\.?|#|code|tag|tag no\.?|asset (no|tag)\.?)$/],
+    ['E', /spec\.? ?ref|reference|clause|source/], ['F', /qty.*written/], ['G', /qty|quantity|^nos?\.?$/],
+    ['C', /^item|description|equipment|^name|^asset/], ['D', /spec|size|type|model|requirement|make/], ['B', /area|zone|location|room|level|floor|block/]
+  ],
+  meters: [['E', /serial/], ['F', /location/], ['G', /reading/], ['H', /unit/], ['I', /date|time/], ['J', /photo/],
+    ['A', /^ref|^no/], ['B', /utility|type/], ['C', /meter|item/], ['D', /account|note/]],
+  docs: [['G', /status/], ['H', /received/], ['I', /held|location/], ['J', /remark|comment/], ['A', /^ref|^no/],
+    ['B', /category|type/], ['C', /document|item/], ['D', /source/], ['E', /why|purpose/], ['F', /deadline|expir/]],
+  new: [['G', /status/], ['H', /supplier|target/], ['A', /^ref|^no/], ['B', /area|location/], ['C', /item/], ['D', /spec/],
+    ['E', /ref|source/], ['F', /qty|quantity/]],
+  log: [['A', /log no|^no\.?$|^ref/], ['B', /date found|^date$/], ['C', /sheet|area/], ['D', /item ref|ref/], ['E', /wrong|issue|description|defect/],
+    ['F', /spec/], ['G', /found|actual/], ['H', /photo/], ['I', /cost/], ['J', /raised with|with/], ['K', /raised/], ['L', /status/], ['M', /remark|comment/]]
+};
+const ADD_COLS = { H: 'Actual qty found', I: 'Variance (actual - spec)', J: 'Condition', K: 'Result', L: 'Photo ref', M: 'Remarks' };
+const NEVER = /initial|signature|signed/;
+function letter(n) { let s = ''; while (n > 0) { const m = (n - 1) % 26; s = String.fromCharCode(65 + m) + s; n = Math.floor((n - 1) / 26); } return s; }
+function mapColumns(kind, header) {
+  const used = new Set(), map = {};
+  const cols = Object.keys(header).sort((a, b) => colNum(a) - colNum(b));
+  for (const [canon, re] of CANON[kind]) {
+    const c = cols.find(c2 => !used.has(c2) && re.test(String(header[c2]).trim().toLowerCase()) && !NEVER.test(String(header[c2]).toLowerCase()));
+    if (c) { map[canon] = c; used.add(c); }
+  }
+  return map;
+}
+function detectKind(name, header) {
+  const n = name.toLowerCase();
+  if (n === 'guide') return 'guide';
+  if (n === 'summary') return 'summary';
+  const hv = Object.values(header).map(x => String(x).trim().toLowerCase());
+  const has = (re) => hv.some(x => re.test(x));
+  if (has(/^log no/) || has(/what is wrong/)) return 'log';
+  if (has(/^reading/)) return 'meters';
+  if (has(/date received/)) return 'docs';
+  if (has(/supplier/) && has(/status/)) return 'new';
+  if (has(/^item|description|equipment|^name|^asset/)) return 'area';
+  return 'other';
+}
+function findHeaderRow(rows, maxRow) {
+  for (let i = 1; i <= Math.min(20, maxRow); i++) {
+    const r = rows[i] || {};
+    const a = String(r.A || '').toLowerCase();
+    if (a === 'ref' || a === 'log no.' || a === 'area (sheet)') return i;
+  }
+  for (let i = 1; i <= Math.min(20, maxRow); i++) {
+    const r = rows[i] || {};
+    const texts = Object.values(r).filter(v => typeof v === 'string');
+    if (texts.length >= 3 && texts.some(t => /^(ref|s\/?n|no\.?|item|description|item no\.?|#)/i.test(t.trim()))) return i;
+  }
+  return 0;
+}
+function qtyNumber(v) {
+  if (typeof v === 'number') return v;
+  const s = String(v || '').trim();
+  if (!s) return '';
+  let m = s.match(/^(\d+(?:\.\d+)?)\s*[x×]\s*(\d+(?:\.\d+)?)/i);
+  if (m) return Number(m[1]) * Number(m[2]);
+  m = s.match(/^(\d+(?:\.\d+)?)(\s*[a-z.]*)?$/i);
+  return m ? Number(m[1]) : '';
+}
 async function parseMaster(buf) {
   const { zip, sheets, sst } = await readWorkbook(buf);
   const out = [];
   for (const sh of sheets) {
     const doc = parseXml(await zip.file(sh.path).async('string'));
-    const rows = {}; const formulas = {};
-    let maxRow = 0;
+    const raw = {}; const formulas = {};
+    let maxRow = 0, maxCol = 0;
     for (const r of els(doc, 'row')) {
       const rn = parseInt(r.getAttribute('r'), 10);
       maxRow = Math.max(maxRow, rn);
@@ -213,55 +353,68 @@ async function parseMaster(buf) {
       for (const c of els(r, 'c')) {
         const ref = c.getAttribute('r');
         const col = colOf(ref);
+        maxCol = Math.max(maxCol, colNum(col));
         const f = els(c, 'f')[0];
         if (f) { formulas[ref] = true; continue; }
         const v = cellValue(c, sst);
         if (v !== '') cells[col] = typeof v === 'string' ? v.trim() : v;
       }
-      rows[rn] = cells;
+      raw[rn] = cells;
     }
-    const dv = {};
+    const dvRaw = {};
     for (const d of els(doc, 'dataValidation')) {
       const f1 = els(d, 'formula1')[0];
-      if (d.getAttribute('type') !== 'list' || !f1) continue;
+      if (d.getAttribute('type') !== 'list' || !f1 || !/^"/.test(f1.textContent)) continue;
       const list = f1.textContent.replace(/^"|"$/g, '').split(',').map(x => x.trim()).filter(Boolean);
-      for (const rng of (d.getAttribute('sqref') || '').split(/\s+/)) if (rng) dv[colOf(rng.split(':')[0])] = list;
+      for (const rng of (d.getAttribute('sqref') || '').split(/\s+/)) if (rng) dvRaw[colOf(rng.split(':')[0])] = list;
     }
-    // header row: the row whose column A is "Ref" or "Log no."
-    let headerRow = 0;
-    for (let i = 1; i <= Math.min(12, maxRow); i++) {
-      const a = String((rows[i] || {}).A || '').toLowerCase();
-      if (a === 'ref' || a === 'log no.' || a === 'area (sheet)') { headerRow = i; break; }
+    const headerRow = findHeaderRow(raw, maxRow);
+    const rawHeader = headerRow ? raw[headerRow] : {};
+    const kind = detectKind(sh.name, rawHeader);
+    if (kind === 'guide' || kind === 'summary' || kind === 'other') {
+      out.push({ name: sh.name, path: sh.path, kind, title: (raw[1] || {}).A || sh.name, notes: [], header: rawHeader, headerRow, rows: raw, items: [], spares: [], dv: dvRaw, maxRow, map: {}, addCols: {}, extra: [] });
+      continue;
     }
-    const header = headerRow ? rows[headerRow] : {};
-    const hv = Object.values(header).map(x => String(x).toLowerCase());
-    let kind = 'other';
-    if (sh.name.toLowerCase() === 'guide') kind = 'guide';
-    else if (sh.name.toLowerCase() === 'summary') kind = 'summary';
-    else if (hv.includes('actual qty found')) kind = 'area';
-    else if (hv.some(x => x.startsWith('reading'))) kind = 'meters';
-    else if (hv.includes('date received')) kind = 'docs';
-    else if (String(header.A || '').toLowerCase() === 'log no.') kind = 'log';
-    else if (hv.includes('status')) kind = 'new';
-    const items = [], spares = [];
-    if (headerRow) {
-      for (let i = headerRow + 1; i <= maxRow; i++) {
-        const r = rows[i] || {};
-        if (kind === 'log') { if (r.A && String(r.A).toUpperCase() !== 'EX') items.push(i); continue; }
-        if (!blank(r.A) || !blank(r.C)) items.push(i);
-        else if (kind === 'area' ? formulas['K' + i] : true) spares.push(i);
+    const map = mapColumns(kind, rawHeader);
+    const addCols = {};
+    if (kind === 'area') {
+      let next = maxCol;
+      for (const c of ['H', 'I', 'J', 'K', 'L', 'M']) {
+        if (map[c]) continue;
+        if (c === 'I' && !map.G) continue;
+        if (c === 'K' && !map.G && !map.J) { /* result still useful */ }
+        map[c] = letter(++next); addCols[c] = ADD_COLS[c];
       }
     }
-    const notes = [2, 3, 4].map(i => (rows[i] || {}).A).filter(x => x && i_notHeader(x, header));
-    out.push({
-      name: sh.name, path: sh.path, kind, title: (rows[1] || {}).A || sh.name, notes, header, headerRow,
-      rows: Object.fromEntries(items.concat(spares).map(i => [i, rows[i] || {}]).concat(kind === 'guide' || kind === 'summary' ? Object.entries(rows) : [])),
-      items, spares, dv, maxRow
-    });
+    const inv = {}; for (const [k, v] of Object.entries(map)) inv[v] = k;
+    const extra = Object.keys(rawHeader).filter(c => !inv[c] && !NEVER.test(String(rawHeader[c]).toLowerCase())).map(c => ({ col: c, label: String(rawHeader[c]) }));
+    const header = {}; for (const [k, v] of Object.entries(map)) header[k] = addCols[k] || rawHeader[v];
+    const dv = {}; for (const [k, v] of Object.entries(map)) if (dvRaw[v]) dv[k] = dvRaw[v];
+    const canonRow = (r) => {
+      const o = {};
+      for (const [k, v] of Object.entries(map)) if (r[v] !== undefined && !addCols[k]) o[k] = r[v];
+      for (const e of extra) if (r[e.col] !== undefined) o['x:' + e.col] = r[e.col];
+      if (kind === 'area' && o.G !== undefined && typeof o.G !== 'number') { const n = qtyNumber(o.G); if (n !== '') { if (o.F === undefined && !map.F) o.F = o.G; o.G = n; } }
+      if (kind === 'area' && !map.G && o.F !== undefined) { const n = qtyNumber(o.F); if (n !== '') o.G = n; }
+      return o;
+    };
+    const rows = {}, items = [], spares = [];
+    const refC = map.A, itemC = map.C || map.A;
+    if (headerRow) {
+      for (let i = headerRow + 1; i <= maxRow; i++) {
+        const r = raw[i] || {};
+        const refV = refC ? r[refC] : undefined, itemV = itemC ? r[itemC] : undefined;
+        if (kind === 'log') { if (!blank(refV) && String(refV).toUpperCase() !== 'EX') { items.push(i); rows[i] = canonRow(r); } continue; }
+        if (!blank(refV) || !blank(itemV)) { items.push(i); rows[i] = canonRow(r); }
+        else if (kind !== 'area' || (map.K && !addCols.K ? formulas[map.K + i] : true)) { spares.push(i); rows[i] = canonRow(r); }
+      }
+    }
+    const notes = [];
+    for (let i = 2; i < (headerRow || 5); i++) { const a = (raw[i] || {}).A; if (a) notes.push(a); }
+    out.push({ name: sh.name, path: sh.path, kind, title: (raw[1] || {}).A || sh.name, notes, header, rawHeader, headerRow, rows, items, spares, dv, maxRow, map, addCols, extra, growable: spares.length === 0 });
   }
-  return { sheets: out, importedAt: Date.now() };
+  return { sheets: out, importedAt: Date.now(), v: 2 };
 }
-function i_notHeader(x, header) { return x !== header.A; }
 
 /* ---------------- photos ---------------- */
 function loadImg(file) {
@@ -289,6 +442,7 @@ async function compressPhoto(file, label) {
   g.fillStyle = '#fff'; g.fillText(label, fs / 2, h - fs * 0.5);
   return new Promise((res, rej) => cv.toBlob(b => b ? res(b) : rej(new Error('Could not compress the photo')), 'image/jpeg', PHOTO_QUALITY));
 }
+function sheetCode(sh) { return (sh.name.replace(/[^A-Za-z0-9]+/g, '') || 'Sheet').slice(0, 12); }
 function photosFor(sheet, row) {
   return Array.from(S.photos.values()).filter(p => p.sheet === sheet && p.row === row).sort((a, b) => a.n - b.n);
 }
@@ -303,7 +457,8 @@ function takePhoto(sh, row, ref, after) {
   inp.onchange = async () => {
     const f = inp.files && inp.files[0];
     if (!f) return;
-    const safeRef = String(ref || ('ROW' + row)).replace(/[^A-Za-z0-9_-]/g, '_');
+    const plain = String(ref || '').trim();
+    const safeRef = (!plain ? sheetCode(sh) + '-R' + row : /^\d+(\.\d+)?$/.test(plain) ? sheetCode(sh) + '-' + plain : plain).replace(/[^A-Za-z0-9_-]/g, '_');
     const used = Array.from(S.photos.values()).filter(p => p.ref === safeRef).map(p => p.n);
     const n = (used.length ? Math.max(...used) : 0) + 1;
     const name = `${safeRef}-${n}.jpg`;
@@ -395,7 +550,7 @@ async function render() {
   const h = decodeURIComponent(location.hash.slice(1) || '/');
   setNav('');
   $('#backBtn').style.visibility = h === '/' ? 'hidden' : 'visible';
-  if (!S.model && !/^\/(help|settings)/.test(h)) return welcome();
+  if (!S.model && !/^\/(help|settings|projects)/.test(h)) return welcome();
   for (const [re, fn] of routes) { const m = h.match(re); if (m) return fn(...m.slice(1)); }
   return home();
 }
@@ -409,8 +564,9 @@ function welcome() {
   <button class="btn primary" id="imp">Load master checklist (Excel)</button>
   <button class="btn" id="rest">Restore from a backup</button>
   <a class="btn" href="#/help">How to use and test offline</a>`);
-  $('#imp').onclick = importMaster;
+  $('#imp').onclick = () => importMaster(false);
   $('#rest').onclick = restoreBackup;
+  if (regList().length > 1) { const a = document.createElement('a'); a.className = 'btn'; a.href = '#/projects'; a.textContent = 'Open another checklist'; $('#main').appendChild(a); }
 }
 function pickFile(accept, multiple = false) {
   return new Promise(res => {
@@ -420,23 +576,29 @@ function pickFile(accept, multiple = false) {
     inp.click();
   });
 }
-async function importMaster() {
+async function importMaster(asNew) {
   const [f] = await pickFile('.xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
   if (!f) return;
-  if (S.model && !(await ask('Replace the master checklist? Your entries are kept and matched by sheet and row.', 'Replace'))) return;
+  if (!asNew && S.model && !(await ask('Replace the master file of this checklist? Your entries are kept and matched by sheet and row. To start a different project, use “Add another checklist” instead.', 'Replace'))) return;
   toast('Reading the Excel file…');
+  const prev = regCurrent().id;
+  let created = null;
   try {
     const buf = await f.arrayBuffer();
     const model = await parseMaster(buf);
-    if (!model.sheets.some(s => s.kind === 'area')) throw new Error('This file does not look like the checklist (no area sheets found).');
+    if (!model.sheets.some(s => s.kind === 'area')) throw new Error('No checklist sheet found. A sheet needs a header row with an Item or Description column.');
     model.fileName = f.name;
+    if (asNew && S.model) { created = newProject(); await switchProject(created.id); }
     await dbPut('meta', buf, 'master');
     await dbPut('meta', model, 'model');
     S.model = model;
     if (navigator.storage && navigator.storage.persist) { try { await navigator.storage.persist(); } catch (e) { /* ignore */ } }
-    toast('Checklist loaded: ' + model.sheets.filter(s => s.kind === 'area').length + ' area sheets.');
+    toast('Checklist loaded: ' + model.sheets.filter(s => s.kind === 'area').length + ' checklist sheet(s).');
     go('/'); render();
-  } catch (e) { toast('Could not load: ' + e.message, 5000); }
+  } catch (e) {
+    if (created) { await removeProject(created.id); await switchProject(prev); }
+    toast('Could not load: ' + e.message, 6000);
+  }
 }
 
 function home() {
@@ -458,14 +620,15 @@ function home() {
     return `<button class="areabtn" data-go="/s/${sheetIndex(sh)}">${esc(sh.name)}<small>${sub}</small></button>`;
   }).join('');
   const logSh = S.model.sheets.find(s => s.kind === 'log');
-  const m = main(`${backupBanner()}
+  const m = main(`<div class="card result"><span style="font-size:16px">Checklist:<br><b style="font-size:18px">${esc(projectTitle(regCurrent(), S.model))}</b></span><a class="btn small" href="#/projects">Switch / add</a></div>
+    ${backupBanner()}
     <input id="q" type="search" placeholder="Search all items (ref, name, zone)" enterkeyhint="search">
     <div style="height:8px"></div>
     <label class="switch">Show only unchecked items <input type="checkbox" id="unc" ${S.settings.uncheckedOnly ? 'checked' : ''}></label>
     <div class="card"><b>Overall:</b> ${tot.items - tot.notChecked} of ${tot.items} checked (${pctTxt(tot.items ? (tot.items - tot.notChecked) / tot.items : 0)})${tot.disc ? ` · <span class="redtxt">${tot.disc} discrepancies</span>` : ''}</div>
     <h3>Areas</h3>${areaHtml}
     <h3>Meters, documents, new items</h3>${other}
-    ${logSh ? `<button class="areabtn" data-go="/log">${esc(logSh.name)}<small>${S.log.length} logged · ${o.openLog} not closed · S$ ${o.cost.toLocaleString()}</small></button>` : ''}
+    <button class="areabtn" data-go="/log">${esc(logSh ? logSh.name : 'Discrepancy Log')}<small>${S.log.length} logged · ${o.openLog} not closed · S$ ${o.cost.toLocaleString()}</small></button>
     <button class="areabtn" data-go="/summary">Summary<small>Live totals per area</small></button>
     <h3>More</h3>
     <a class="btn" href="#/settings">Settings and storage</a>
@@ -544,7 +707,7 @@ function sheetList(idx) {
     <div style="height:8px"></div>
     <div class="chips">${filters.map(x => `<button data-f="${esc(x)}" class="${x === f ? 'on' : ''}">${esc(x)}</button>`).join('')}</div>
     <div class="muted" id="count"></div><div id="list"></div>
-    ${sh.spares.length && sh.kind !== 'log' ? `<button class="btn" id="add">+ Add an item not on the list</button>` : ''}`);
+    ${(sh.spares.length || sh.growable) && sh.kind !== 'log' ? `<button class="btn" id="add">+ Add an item not on the list</button>` : ''}`);
   m.querySelectorAll('[data-f]').forEach(b => b.onclick = () => {
     f = b.dataset.f; S.filter[sh.name] = f;
     m.querySelectorAll('[data-f]').forEach(x => x.classList.toggle('on', x === b)); draw();
@@ -555,9 +718,10 @@ function sheetList(idx) {
   draw();
 }
 async function addRow(sh) {
-  const free = sh.spares.find(r => !isUsed(sh, r));
+  let free = sh.spares.find(r => !isUsed(sh, r));
+  if (!free && sh.growable) free = Math.max(sh.maxRow, ...extraRows(sh)) + 1;
   if (!free) { toast('No spare rows left on this sheet in the Excel. Use Remarks or the Discrepancy Log.', 4500); return; }
-  const prefix = String(val(sh, sh.items[0], 'A') || 'X').split('-')[0];
+  const prefix = String((sh.items.length && val(sh, sh.items[0], 'A')) || sheetCode(sh)).split('-')[0];
   const nums = rowsOf(sh).map(r => parseInt(String(val(sh, r, 'A')).split('-')[1], 10)).filter(n => !isNaN(n));
   const ref = `${prefix}-${String((nums.length ? Math.max(...nums) : 0) + 1).padStart(3, '0')}`;
   await setVal(sh, free, '_added', true);
@@ -582,6 +746,9 @@ function searchAll(q) {
 }
 
 /* ---------------- item screen ---------------- */
+function extraInfo(sh, r) {
+  return (sh.extra || []).map(e => { const v = masterRow(sh, r)['x:' + e.col]; return blank(v) ? '' : `<dt>${esc(e.label)}</dt><dd>${esc(v)}</dd>`; }).join('');
+}
 function fieldLabel(sh, col, fallback) { return esc(sh.header[col] || fallback || col); }
 function textField(sh, r, col, opts = {}) {
   const v = val(sh, r, col);
@@ -638,7 +805,7 @@ function prevNext(sh, r) {
 }
 function itemScreen(idx, row) {
   const sh = S.model.sheets[+idx]; const r = +row;
-  if (!sh || !(r in sh.rows)) return home();
+  if (!sh || !rowExists(sh, r)) return home();
   const [prev, next] = prevNext(sh, r);
   const nav = setNav(`<button class="btn" id="prev" ${prev ? '' : 'disabled'}>◀ Prev</button><button class="btn primary" id="next" ${next ? '' : 'disabled'}>Next ▶</button>`);
   $('#prev', nav).onclick = () => prev && go(`/i/${idx}/${prev}`);
@@ -680,7 +847,8 @@ function areaItem(sh, r) {
         <dl class="kv">
           ${val(sh, r, 'B') ? `<dt>Zone</dt><dd>${esc(val(sh, r, 'B'))}</dd>` : ''}
           ${val(sh, r, 'D') ? `<dt>Spec</dt><dd>${esc(val(sh, r, 'D'))}</dd>` : ''}
-          ${val(sh, r, 'E') ? `<dt>Spec ref</dt><dd>${esc(val(sh, r, 'E'))}</dd>` : ''}
+          ${val(sh, r, 'E') ? `<dt>${fieldLabel(sh, 'E', 'Spec ref')}</dt><dd>${esc(val(sh, r, 'E'))}</dd>` : ''}
+          ${extraInfo(sh, r)}
           <dt>Spec qty</dt><dd>${esc(val(sh, r, 'F') || (blank(G) ? '–' : G))}${!blank(G) && String(val(sh, r, 'F')) !== String(G) ? ` (= ${esc(G)})` : ''}</dd>
           <dt>Variance</dt><dd id="var">${vr === '' ? '–' : (vr > 0 ? '+' : '') + vr}</dd>
         </dl>
@@ -1039,22 +1207,25 @@ async function buildXlsx() {
   for (const sh of S.model.sheets) {
     if (!['area', 'meters', 'docs', 'new', 'log'].includes(sh.kind)) continue;
     const w = new SheetWriter(parseXml(await zip.file(sh.path).async('string')), dateStyles);
-    const put = (r, col, opts) => w.set(col + r, val(sh, r, col), opts);
+    const M = sh.map || {};
+    const ws = (col, r, v, opts) => { if (M[col]) w.set(M[col] + r, v, opts); };
+    const put = (r, col, opts) => ws(col, r, val(sh, r, col), opts);
+    for (const [c, label] of Object.entries(sh.addCols || {})) if (sh.headerRow) w.set(M[c] + sh.headerRow, label);
     if (sh.kind === 'area') {
-      for (const r of sh.items.concat(sh.spares)) {
+      for (const r of sh.items.concat(sh.spares, extraRows(sh))) {
         const used = isUsed(sh, r);
         if (used) ['A', 'B', 'C', 'D', 'G'].forEach(c => put(r, c));
         if (sh.items.includes(r) || used) {
           put(r, 'H'); put(r, 'J'); put(r, 'M');
-          w.set('L' + r, photoRefText(sh.name, r));
+          ws('L', r, photoRefText(sh.name, r));
         }
-        w.set('I' + r, variance(sh, r)); w.set('K' + r, areaResult(sh, r));
+        if (sh.items.includes(r) || used || !(sh.addCols || {}).K) { ws('I', r, variance(sh, r)); ws('K', r, areaResult(sh, r)); }
       }
     } else if (sh.kind === 'meters') {
       for (const r of rowsOf(sh)) {
         if (isUsed(sh, r)) ['A', 'B', 'C', 'D'].forEach(c => put(r, c));
         ['E', 'F', 'G', 'H'].forEach(c => put(r, c)); put(r, 'I', { date: true });
-        w.set('J' + r, photoRefText(sh.name, r));
+        ws('J', r, photoRefText(sh.name, r));
       }
     } else if (sh.kind === 'docs') {
       for (const r of rowsOf(sh)) {
@@ -1065,11 +1236,11 @@ async function buildXlsx() {
       for (const r of rowsOf(sh)) { if (isUsed(sh, r)) ['A', 'B', 'C'].forEach(c => put(r, c)); put(r, 'G'); put(r, 'H'); }
     } else if (sh.kind === 'log') {
       const rows = sh.items.slice();
-      let last = rows[rows.length - 1] || sh.headerRow + 1;
+      let last = rows[rows.length - 1] || sh.headerRow;
       S.log.forEach((l, i) => {
         let r = rows[i];
-        if (r === undefined) { r = ++last; w.cloneRow(rows[rows.length - 1], r); w.set('A' + r, 'D-' + String(i + 1).padStart(3, '0')); logLast = r; }
-        for (const c of ['B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M']) w.set(c + r, l.f[c], { date: c === 'B' || c === 'K' });
+        if (r === undefined) { r = ++last; if (rows.length) w.cloneRow(rows[rows.length - 1], r); ws('A', r, 'D-' + String(i + 1).padStart(3, '0')); logLast = r; }
+        for (const c of ['B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M']) ws(c, r, l.f[c], { date: c === 'B' || c === 'K' });
       });
       if (logLast) { const dim = els(w.doc, 'dimension')[0]; if (dim) dim.setAttribute('ref', dim.getAttribute('ref').replace(/\d+$/, logLast)); }
     }
@@ -1098,6 +1269,7 @@ async function buildXlsx() {
     }
     zip.file(sum.path, w.xml());
   }
+  if (!logSheet() && S.log.length) await addLogSheet(zip);
   // make sure Excel recalculates everything on open
   const wbx = await zip.file('xl/workbook.xml').async('string');
   if (!/fullCalcOnLoad/.test(wbx)) {
@@ -1105,6 +1277,37 @@ async function buildXlsx() {
   }
   if (zip.file('xl/calcChain.xml')) zip.remove('xl/calcChain.xml');
   return zip.generateAsync({ type: 'blob', compression: 'DEFLATE', mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+}
+async function addLogSheet(zip) {
+  const heads = ['Log no.', 'Date found', 'Sheet', 'Item ref', 'What is wrong', 'Qty per spec', 'Qty found', 'Photo ref', 'Est. cost to make good', 'Raised with', 'Date raised', 'Status', 'Remarks'];
+  const cell = (ref, v) => typeof v === 'number' ? `<c r="${ref}"><v>${v}</v></c>` : `<c r="${ref}" t="inlineStr"><is><t xml:space="preserve">${esc(v)}</t></is></c>`;
+  const cols = 'ABCDEFGHIJKLM'.split('');
+  let rows = `<row r="1">${heads.map((h, i) => cell(cols[i] + 1, h)).join('')}</row>`;
+  S.log.forEach((l, i) => {
+    const r = i + 2;
+    const vals = ['D-' + String(i + 1).padStart(3, '0')].concat(cols.slice(1).map(c => {
+      const v = l.f[c]; if (blank(v)) return '';
+      if (c === 'B' || c === 'K') { const p = parseLocalDate(v); return p ? dateText(p) : v; }
+      return v;
+    }));
+    rows += `<row r="${r}">${vals.map((v, j) => blank(v) ? '' : cell(cols[j] + r, v)).join('')}</row>`;
+  });
+  const xml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<worksheet xmlns="${NS}"><sheetData>${rows}</sheetData></worksheet>`;
+  let n = 1; while (zip.file(`xl/worksheets/sheet${n}.xml`)) n++;
+  const path = `xl/worksheets/sheet${n}.xml`;
+  zip.file(path, xml);
+  let rels = await zip.file('xl/_rels/workbook.xml.rels').async('string');
+  let rid = 1; while (rels.includes(`Id="rId${rid}"`)) rid++;
+  rels = rels.replace('</Relationships>', `<Relationship Id="rId${rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${n}.xml"/></Relationships>`);
+  zip.file('xl/_rels/workbook.xml.rels', rels);
+  let wb = await zip.file('xl/workbook.xml').async('string');
+  const ids = Array.from(wb.matchAll(/sheetId="(\d+)"/g)).map(m => +m[1]);
+  let name = 'Discrepancy Log'; while (S.model.sheets.some(x => x.name === name)) name += ' (app)';
+  wb = wb.replace('</sheets>', `<sheet xmlns:r="${NS_R}" name="${esc(name)}" sheetId="${Math.max(0, ...ids) + 1}" r:id="rId${rid}"/></sheets>`);
+  zip.file('xl/workbook.xml', wb);
+  let ct = await zip.file('[Content_Types].xml').async('string');
+  ct = ct.replace('</Types>', `<Override PartName="/${path}" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>`);
+  zip.file('[Content_Types].xml', ct);
 }
 function stamp() { const d = new Date(), p = n => String(n).padStart(2, '0'); return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}`; }
 function baseName() { return (S.model.fileName || 'Checklist.xlsx').replace(/\.xlsx$/i, ''); }
@@ -1202,8 +1405,10 @@ async function restoreBackup() {
       for (const n of Object.keys(z.files)) if (n.startsWith('photos/') && !z.files[n].dir) photos.push([n.slice(7), z.file(n)]);
     }
     if (!backup || !master) throw new Error('No backup file found. Pick the backup zip (part 1 if it was split).');
-    if (!(await ask(`Restore this backup from ${esc(backup.exportedAt.slice(0, 16).replace('T', ' '))}? It replaces everything on this phone now. (${photos.length} photos found in the selected file${files.length > 1 ? 's' : ''}.)`, 'Restore', true))) return;
+    const intoNew = !!S.model;
+    if (!(await ask(`Restore this backup of ${esc(backup.fileName || 'a checklist')} from ${esc(backup.exportedAt.slice(0, 16).replace('T', ' '))}? ${intoNew ? 'It is added as a separate checklist; your other checklists are not touched.' : ''} (${photos.length} photos found in the selected file${files.length > 1 ? 's' : ''}.)`, 'Restore'))) return;
     const model = await parseMaster(master);
+    if (intoNew) { const p = newProject(); await switchProject(p.id); }
     model.fileName = backup.fileName;
     await dbClear('entries'); await dbClear('log'); await dbClear('photos');
     await dbPut('meta', master, 'master'); await dbPut('meta', model, 'model');
@@ -1234,23 +1439,44 @@ async function settings() {
     <p><b>Protected from automatic clean-up:</b> ${persisted ? 'Yes' : 'No'}</p>
     ${persisted ? '' : '<button class="btn" id="persist">Ask the phone to keep this data</button><p class="muted">Installing the app on the home screen helps. Even so, make a backup after each walk.</p>'}
     <p><b>Master file:</b> ${esc(S.model ? S.model.fileName : 'not loaded')}</p></div>
-    <button class="btn" id="imp">Load master checklist (Excel)</button>
+    <a class="btn" href="#/projects">Switch or add a checklist</a>
+    <button class="btn" id="imp">${S.model ? 'Replace the master file of this checklist' : 'Load master checklist (Excel)'}</button>
     <button class="btn" id="rest">Restore from a backup</button>
-    <button class="btn redfill" id="wipe" ${S.model ? '' : 'disabled'}>Delete all data on this phone</button>
+    <button class="btn redfill" id="wipe" ${S.model ? '' : 'disabled'}>Delete this checklist from the phone</button>
     <p class="muted">App version ${APP_VERSION}. Nothing is sent over the internet. The app only downloads its own files once, so it can open with no signal.</p>`);
   const p = $('#persist'); if (p) p.onclick = async () => { const ok = navigator.storage && navigator.storage.persist ? await navigator.storage.persist() : false; toast(ok ? 'Done: the phone will keep this data.' : 'The phone said no. Install the app on the home screen, then try again.', 4000); settings(); };
-  $('#imp').onclick = importMaster;
+  $('#imp').onclick = () => importMaster(false);
   $('#rest').onclick = restoreBackup;
-  $('#wipe').onclick = () => modal(`<p style="font-size:19px;font-weight:600">This deletes every entry and photo on this phone. Make a backup first.</p><p>Type DELETE to confirm:</p><input id="conf" autocomplete="off"><div style="height:10px"></div><button class="btn redfill" id="ok">Delete everything</button><button class="btn" id="no">Cancel</button>`, (mm, close) => {
+  $('#wipe').onclick = () => modal(`<p style="font-size:19px;font-weight:600">This deletes every entry and photo of “${esc(projectTitle(regCurrent(), S.model))}” from this phone. Other checklists are not touched. Make a backup first.</p><p>Type DELETE to confirm:</p><input id="conf" autocomplete="off"><div style="height:10px"></div><button class="btn redfill" id="ok">Delete everything</button><button class="btn" id="no">Cancel</button>`, (mm, close) => {
     $('#no', mm).onclick = close;
     $('#ok', mm).onclick = async () => {
       if ($('#conf', mm).value.trim().toUpperCase() !== 'DELETE') { toast('Type DELETE to confirm'); return; }
-      for (const s of ['entries', 'photos', 'log', 'meta']) await dbClear(s);
-      S.model = null; S.entries.clear(); S.photos.clear(); S.log = []; S.settings = { lastBackup: null, changes: 0, uncheckedOnly: false };
+      const cur = regCurrent();
+      await removeProject(cur.id);
+      const rest = regList();
+      await switchProject((rest.find(p => p.id !== cur.id) || rest[0]).id);
       close(); go('/'); render();
     };
   });
   void m;
+}
+async function projects() {
+  setTitle('Checklists');
+  const list = regList(); const cur = regCurrent();
+  const infos = await Promise.all(list.map(p => p.db === cur.db ? Promise.resolve({ loaded: !!S.model, fileName: S.model && S.model.fileName, entries: S.entries.size }) : peekModel(p)));
+  const shown = list.map((p, i) => [p, infos[i]]).filter(([p, inf]) => inf.loaded || p.db === cur.db);
+  const m = main(`<p class="muted">Each checklist keeps its own entries, photos and backups. Tap one to open it.</p>
+    ${shown.map(([p, inf]) => `<button class="areabtn" data-p="${esc(p.id)}" style="${p.db === cur.db ? 'border:3px solid var(--brand)' : ''}">${esc(p.title || (inf.fileName ? inf.fileName.replace(/\.xlsx$/i, '') : 'Empty checklist'))}
+      <small>${p.db === cur.db ? 'Open now · ' : ''}${inf.loaded ? `${inf.entries || 0} items with entries` : 'No master file loaded yet'}</small></button>`).join('')}
+    <button class="btn primary" id="addp">+ Add another checklist (load Excel)</button>
+    ${S.model ? '<button class="btn" id="ren">Rename the open checklist</button>' : ''}
+    <p class="muted">Tip: back up each checklist separately from its own Export / Backup screen.</p>`);
+  m.querySelectorAll('[data-p]').forEach(b => b.onclick = async () => { await switchProject(b.dataset.p); go('/'); render(); });
+  $('#addp').onclick = () => importMaster(true);
+  const ren = $('#ren'); if (ren) ren.onclick = () => modal(`<label class="l">Name for this checklist</label><input id="nm" value="${esc(projectTitle(cur, S.model))}"><div style="height:10px"></div><button class="btn primary" id="ok">Save</button><button class="btn" id="no">Cancel</button>`, (mm, close) => {
+    $('#no', mm).onclick = close;
+    $('#ok', mm).onclick = () => { const l = regList(); const p = l.find(x => x.db === cur.db); if (p) { p.title = $('#nm', mm).value.trim(); regSave(l); } close(); projects(); };
+  });
 }
 function help() {
   setTitle('Help');
@@ -1264,6 +1490,10 @@ function help() {
     <li>Use <b>Next ▶</b> at the bottom to move through the list with one thumb.</li>
     <li>Everything saves as you go. “Saved ✓” shows at the top.</li>
     <li>At the end of each walk tap <b>Export / Backup</b> and save the files.</li></ol></div>
+    <div class="card"><h3>Several projects</h3><ol>
+    <li>Tap <b>Switch / add</b> at the top of the home screen.</li>
+    <li>Tap <b>+ Add another checklist</b> and pick that project's Excel file. Each checklist keeps its own entries, photos and backups.</li>
+    <li>The Excel needs a header row with an <b>Item</b> or <b>Description</b> column. Columns such as Ref, Area, Qty, Actual qty found, Condition, Result, Photo ref and Remarks are found by their names. If the file has no columns for actual qty, condition, result, photo ref or remarks, the export adds them on the right.</li></ol></div>
     <div class="card"><h3>Test with no signal before the real walk</h3><ol>
     <li>With signal, open the app link once and load the master Excel.</li>
     <li>Install it: Android Chrome menu ⋮ then <b>Add to Home screen / Install app</b>. iPhone Safari: Share button then <b>Add to Home Screen</b>.</li>
@@ -1286,6 +1516,7 @@ route(/^\/summary$/, summary);
 route(/^\/export$/, exportScreen);
 route(/^\/settings$/, settings);
 route(/^\/help$/, help);
+route(/^\/projects$/, projects);
 
 /* ---------------- start ---------------- */
 $('#backBtn').onclick = () => {
@@ -1301,9 +1532,14 @@ window.addEventListener('hashchange', render);
 window.addEventListener('error', e => toast('Error: ' + e.message, 5000));
 window.addEventListener('unhandledrejection', e => toast('Error: ' + (e.reason && e.reason.message || e.reason), 5000));
 (async () => {
-  try { await loadState(); } catch (e) { main(`<div class="banner bad">This browser cannot store data (${esc(e.message)}). Do not use private browsing mode.</div>`); return; }
+  try { await initRegistry(); await loadState(); } catch (e) { main(`<div class="banner bad">This browser cannot store data (${esc(e.message)}). Do not use private browsing mode.</div>`); return; }
   render();
   if ('serviceWorker' in navigator && location.protocol !== 'file:') {
-    try { await navigator.serviceWorker.register('sw.js'); } catch (e) { console.warn('SW', e); }
+    const hadController = !!navigator.serviceWorker.controller;
+    let reloaded = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => { // a new app version was installed: load it once
+      if (hadController && !reloaded) { reloaded = true; location.reload(); }
+    });
+    try { const reg = await navigator.serviceWorker.register('sw.js'); reg.update && reg.update().catch(() => {}); } catch (e) { console.warn('SW', e); }
   }
 })();
