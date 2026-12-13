@@ -1,6 +1,6 @@
 /* Take-over Checklist: offline phone app. All data stays in this phone's storage (IndexedDB). */
 'use strict';
-const APP_VERSION = '1.1.0';
+const APP_VERSION = '1.2.0';
 const NS = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
 const NS_R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
 const BAD_CONDITIONS = ['Missing', 'Not working', 'Poor'];
@@ -144,6 +144,7 @@ async function loadState() {
     t.oncomplete = res; t.onerror = res;
   });
   S.log = (await dbAll('log')).sort((a, b) => a.seq - b.seq);
+  S.conflicts = ((await dbGet('meta', 'conflicts')) || []).length;
 }
 async function saveSettings() { await dbPut('meta', S.settings, 'settings'); }
 
@@ -621,6 +622,7 @@ function home() {
   }).join('');
   const logSh = S.model.sheets.find(s => s.kind === 'log');
   const m = main(`<div class="card result"><span style="font-size:16px">Checklist:<br><b style="font-size:18px">${esc(projectTitle(regCurrent(), S.model))}</b></span><a class="btn small" href="#/projects">Switch / add</a></div>
+    ${S.conflicts ? `<a class="banner bad" style="display:block;text-decoration:none;color:inherit" href="#/merge">${S.conflicts} item${S.conflicts === 1 ? '' : 's'} differ between phones. Tap to choose.</a>` : ''}
     ${backupBanner()}
     <input id="q" type="search" placeholder="Search all items (ref, name, zone)" enterkeyhint="search">
     <div style="height:8px"></div>
@@ -631,12 +633,14 @@ function home() {
     <button class="areabtn" data-go="/log">${esc(logSh ? logSh.name : 'Discrepancy Log')}<small>${S.log.length} logged · ${o.openLog} not closed · S$ ${o.cost.toLocaleString()}</small></button>
     <button class="areabtn" data-go="/summary">Summary<small>Live totals per area</small></button>
     <h3>More</h3>
+    <button class="btn" id="merge">Combine another phone's backup</button>
     <a class="btn" href="#/settings">Settings and storage</a>
     <a class="btn" href="#/help">Help: how to use and test offline</a>
     <p class="muted" style="text-align:center">App version ${APP_VERSION}</p>`);
   m.querySelectorAll('[data-go]').forEach(b => b.onclick = () => go(b.dataset.go));
   $('#q').addEventListener('keydown', e => { if (e.key === 'Enter') go('/search/' + encodeURIComponent($('#q').value.trim())); });
   $('#q').addEventListener('search', () => { if ($('#q').value.trim()) go('/search/' + encodeURIComponent($('#q').value.trim())); });
+  $('#merge').onclick = mergeBackup;
   $('#unc').onchange = async () => { S.settings.uncheckedOnly = $('#unc').checked; await saveSettings(); };
   setNav(`<button class="btn primary" id="exp">Export / Backup</button>`);
   $('#exp').onclick = () => go('/export');
@@ -1352,7 +1356,7 @@ function fmtSize(b) { return b > 1048576 ? (b / 1048576).toFixed(1) + ' MB' : Ma
 function exportScreen() {
   setTitle('Export / Backup');
   let photoBytes = 0; for (const p of S.photos.values()) photoBytes += p.size || 0;
-  const m = main(`${backupBanner()}
+  const m = main(`${S.conflicts ? `<a class="banner bad" style="display:block;color:inherit" href="#/merge">${S.conflicts} item(s) still differ between phones. This phone's answers are used unless you choose.</a>` : ''}${backupBanner()}
     <div class="card"><p><b>What you get</b></p>
     <ol><li><b>Excel report</b>: the master checklist with your entries filled in, same layout. Initials and signature columns are left blank.</li>
     <li><b>Backup + photos (.zip)</b>: all photos named by item ref (e.g. SO-001-1.jpg), a copy of the Excel report, and a backup file that can restore everything on any phone.</li></ol>
@@ -1392,18 +1396,9 @@ function exportScreen() {
 async function restoreBackup() {
   const files = await pickFile('.zip,application/zip', true);
   if (!files.length) return;
-  let backup = null, master = null;
-  const photos = [];
   toast('Reading backup…');
   try {
-    for (const f of files) {
-      const z = await JSZip.loadAsync(f);
-      const bj = z.file('backup.json');
-      if (bj) backup = JSON.parse(await bj.async('string'));
-      const mf = Object.keys(z.files).find(n => n.startsWith('master/') && n.toLowerCase().endsWith('.xlsx'));
-      if (mf) master = await z.file(mf).async('arraybuffer');
-      for (const n of Object.keys(z.files)) if (n.startsWith('photos/') && !z.files[n].dir) photos.push([n.slice(7), z.file(n)]);
-    }
+    const { backup, master, photos } = await readBackupFiles(files);
     if (!backup || !master) throw new Error('No backup file found. Pick the backup zip (part 1 if it was split).');
     const intoNew = !!S.model;
     if (!(await ask(`Restore this backup of ${esc(backup.fileName || 'a checklist')} from ${esc(backup.exportedAt.slice(0, 16).replace('T', ' '))}? ${intoNew ? 'It is added as a separate checklist; your other checklists are not touched.' : ''} (${photos.length} photos found in the selected file${files.length > 1 ? 's' : ''}.)`, 'Restore'))) return;
@@ -1427,6 +1422,175 @@ async function restoreBackup() {
     toast(missing ? `Restored. ${missing} photos are in other parts: restore again and pick all parts.` : 'Restored.', 5000);
     go('/'); render();
   } catch (e) { toast('Restore failed: ' + e.message, 6000); }
+}
+
+/* ---------------- combine another phone's backup ---------------- */
+async function readBackupFiles(files) {
+  let backup = null, master = null; const photos = [];
+  for (const f of files) {
+    const z = await JSZip.loadAsync(f);
+    const bj = z.file('backup.json');
+    if (bj) backup = JSON.parse(await bj.async('string'));
+    const mf = Object.keys(z.files).find(n => n.startsWith('master/') && n.toLowerCase().endsWith('.xlsx'));
+    if (mf) master = await z.file(mf).async('arraybuffer');
+    for (const n of Object.keys(z.files)) if (n.startsWith('photos/') && !z.files[n].dir) photos.push([n.slice(7), z.file(n)]);
+  }
+  return { backup, master, photos };
+}
+function sameLayout(a, b) {
+  const sig = (m) => m.sheets.filter(s => ['area', 'meters', 'docs', 'new', 'log'].includes(s.kind)).map(s => s.name + ':' + s.items.length).join('|');
+  return sig(a) === sig(b);
+}
+const fieldEq = (a, b) => String(a == null ? '' : a).trim() === String(b == null ? '' : b).trim();
+async function getConflicts() { return (await dbGet('meta', 'conflicts')) || []; }
+async function setConflicts(list) { await dbPut('meta', list, 'conflicts'); S.conflicts = list.length; }
+
+async function mergeBackup() {
+  if (!S.model) { toast('Open or load the checklist first, then combine.'); return; }
+  const files = await pickFile('.zip,application/zip', true);
+  if (!files.length) return;
+  toast('Reading the other phone\'s backup…');
+  try {
+    const { backup, master, photos } = await readBackupFiles(files);
+    if (!backup || !master) throw new Error('No backup file found. Pick the other phone\'s backup zip (all parts if it was split).');
+    const theirModel = await parseMaster(master);
+    if (!sameLayout(theirModel, S.model)) throw new Error(`That backup is for a different checklist (${backup.fileName || 'unknown file'}). Open the matching checklist first.`);
+    if (!(await ask(`Combine the backup from ${esc(backup.exportedAt.slice(0, 16).replace('T', ' '))} into “${esc(projectTitle(regCurrent(), S.model))}”?<br><br>Nothing on this phone is overwritten. Where the two phones differ, you choose.`, 'Combine'))) return;
+
+    // 1. items the other phone added in spare rows: keep them apart from ours
+    const rowMap = new Map(); const reserved = new Set(); const refMap = new Map(); let skippedAdded = 0;
+    const freeRow = (sh) => {
+      let r = sh.spares.find(x => !isUsed(sh, x) && !reserved.has(key(sh.name, x)));
+      if (!r && sh.growable) { r = Math.max(sh.maxRow, ...extraRows(sh), ...Array.from(reserved).filter(k => k.startsWith(sh.name + '!')).map(k => +k.split('!').pop())) + 1; }
+      return r;
+    };
+    for (const e of backup.entries) {
+      if (!e.f || !e.f._added) continue;
+      const sh = sheetBy(e.sheet); if (!sh) continue;
+      const same = rowsOf(sh).find(r => isUsed(sh, r) && (fieldEq(val(sh, r, 'A'), e.f.A) || fieldEq(val(sh, r, '_origRef'), e.f.A)) && fieldEq(val(sh, r, 'C'), e.f.C));
+      if (same && !fieldEq(val(sh, same, 'A'), e.f.A)) { refMap.set(sh.name + '|' + e.f.A, val(sh, same, 'A')); e.f = Object.assign({}, e.f, { A: val(sh, same, 'A') }); }
+      if (same) { rowMap.set(e.k, same); continue; }
+      const mine = S.entries.get(key(sh.name, e.row));
+      if (!(mine && mine.f && mine.f._added) && !reserved.has(e.k)) { rowMap.set(e.k, e.row); reserved.add(e.k); continue; }
+      const r = freeRow(sh);
+      if (!r) { skippedAdded++; rowMap.set(e.k, null); continue; }
+      rowMap.set(e.k, r); reserved.add(key(sh.name, r));
+      // both phones may have given their extra item the same ref: give this one the next free ref
+      const refs = new Set(rowsOf(sh).map(x => String(val(sh, x, 'A'))));
+      for (const ee of backup.entries) if (ee.sheet === sh.name && ee.f && ee.f.A && ee !== e) refs.add(String(ee.f.A));
+      if (e.f.A && refs.has(String(e.f.A))) {
+        const parts = String(e.f.A).match(/^(.*?)(\d+)$/);
+        let nr = String(e.f.A) + '-B';
+        if (parts) { let n = +parts[2]; do { n++; nr = parts[1] + String(n).padStart(parts[2].length, '0'); } while (refs.has(nr)); }
+        refMap.set(sh.name + '|' + e.f.A, nr);
+        e.f = Object.assign({}, e.f, { A: nr, _origRef: e.f.A });
+      }
+    }
+
+    // 2. answers: fill gaps, list differences
+    let filled = 0; const newConf = [];
+    for (const e of backup.entries) {
+      const sh = sheetBy(e.sheet); if (!sh || !e.f) continue;
+      const row = rowMap.has(e.k) ? rowMap.get(e.k) : e.row;
+      if (row == null) continue;
+      const k = key(sh.name, row);
+      const mine = S.entries.get(k) || { k, sheet: sh.name, row, f: {} };
+      const theirs = {}; let changed = false;
+      for (const [col, inc] of Object.entries(e.f)) {
+        if (col.startsWith('_')) { if (!(col in mine.f)) { mine.f[col] = inc; changed = true; } continue; }
+        if (blank(inc)) continue;
+        const has = col in mine.f && !blank(mine.f[col]);
+        if (!has) { mine.f[col] = inc; changed = true; filled++; }
+        else if (!fieldEq(mine.f[col], inc)) theirs[col] = inc;
+      }
+      if (changed) { mine.updated = Date.now(); S.entries.set(k, mine); await dbPut('entries', mine); }
+      if (Object.keys(theirs).length) newConf.push({ sheet: sh.name, row, theirs, at: Date.now() });
+    }
+
+    // 3. photos: keep all; rename the other phone's photo if the name is taken by a different photo
+    const meta = new Map((backup.photos || []).map(p => [p.name, p]));
+    const nameMap = {}; let addedPhotos = 0;
+    for (const [name, zf] of photos) {
+      const m0 = meta.get(name) || { name, ref: name.replace(/-\d+\.jpg$/i, ''), n: parseInt((name.match(/-(\d+)\.jpg$/i) || [0, 1])[1], 10) };
+      const ref = refMap.get(m0.sheet + '|' + m0.ref) || m0.ref;
+      const dup = Array.from(S.photos.values()).find(p => p.ref === ref && p.size === m0.size && p.created === m0.created);
+      if (dup) { nameMap[name] = dup.name; continue; } // this photo is already here
+      const pk = m0.sheet ? m0.sheet + '!' + m0.row : null;
+      const row = pk && rowMap.has(pk) ? rowMap.get(pk) : m0.row;
+      if (pk && row == null) continue;
+      let newName = ref === m0.ref ? name : `${ref}-${m0.n}.jpg`, n = m0.n;
+      if (S.photos.has(newName)) {
+        const used = Array.from(S.photos.values()).filter(p => p.ref === ref).map(p => p.n);
+        n = Math.max(0, ...used) + 1; newName = `${ref}-${n}.jpg`;
+      }
+      const blob = new Blob([await zf.async('arraybuffer')], { type: 'image/jpeg' });
+      const rec = { name: newName, ref, sheet: m0.sheet, row, n, size: blob.size, created: m0.created || Date.now(), from: 'other phone', blob };
+      await dbPut('photos', rec); delete rec.blob; S.photos.set(newName, rec);
+      nameMap[name] = newName; addedPhotos++;
+    }
+
+    // 4. discrepancy log: add the other phone's entries after ours, skip ones already here
+    let addedLog = 0; let seq = Math.max(Date.now(), ...S.log.map(l => l.seq + 1));
+    for (const l of (backup.log || []).slice().sort((a, b) => a.seq - b.seq)) {
+      if (S.log.some(x => x.id === l.id)) continue;
+      const c = JSON.parse(JSON.stringify(l));
+      if (refMap.has(c.f.C + '|' + c.f.D)) c.f.D = refMap.get(c.f.C + '|' + c.f.D);
+      if (c.f.H) c.f.H = String(c.f.H).split(/\s*,\s*/).map(n => nameMap[n] || n).join(', ');
+      c.seq = seq++; c.from = 'other phone';
+      S.log.push(c); await dbPut('log', c); addedLog++;
+    }
+
+    const all = (await getConflicts()).filter(c => !newConf.some(n => n.sheet === c.sheet && n.row === c.row)).concat(newConf);
+    await setConflicts(all);
+    await bumpChanges();
+    const dupHint = addedLog ? ' Check the Discrepancy Log in case both phones logged the same problem.' : '';
+    modal(`<h3>Combined</h3><ul>
+      <li>${filled} answer${filled === 1 ? '' : 's'} filled in from the other phone</li>
+      <li>${addedPhotos} photo${addedPhotos === 1 ? '' : 's'} added</li>
+      <li>${addedLog} discrepancy log entr${addedLog === 1 ? 'y' : 'ies'} added.${dupHint}</li>
+      ${skippedAdded ? `<li class="redtxt">${skippedAdded} extra item(s) not added: no spare rows left</li>` : ''}
+      <li><b>${newConf.length} item${newConf.length === 1 ? '' : 's'} where the phones differ</b>${newConf.length ? ': choose the right answer on the next screen.' : '.'}</li></ul>
+      <button class="btn primary" data-x>${newConf.length ? 'Choose answers' : 'OK'}</button>`, (mm, close) => {
+      $('[data-x]', mm).onclick = () => { close(); go(all.length ? '/merge' : '/'); render(); };
+    });
+  } catch (e) { toast('Combine failed: ' + e.message, 7000); console.error(e); }
+}
+
+function showVal(sh, col, v) {
+  if (blank(v)) return '<i class="muted">blank</i>';
+  if (col === 'I' && sh.kind === 'meters' || col === 'H' && sh.kind === 'docs') { const p = parseLocalDate(v); if (p) return esc(dateText(p)); }
+  return esc(v);
+}
+async function mergeScreen() {
+  setTitle('Choose answers');
+  const list = (await getConflicts()).filter(c => sheetBy(c.sheet));
+  if (!list.length) { main(`<div class="banner info">Nothing left to choose. All answers are combined.</div><a class="btn primary" href="#/">Home</a>`); return; }
+  const card = (c, i) => {
+    const sh = sheetBy(c.sheet);
+    const rows = Object.entries(c.theirs).map(([col, v]) => `<tr><td>${fieldLabel(sh, col, col)}</td><td>${showVal(sh, col, val(sh, c.row, col))}</td><td>${showVal(sh, col, v)}</td></tr>`).join('');
+    return `<div class="card"><div class="result"><span>${esc(val(sh, c.row, 'A'))}</span><span class="muted">${esc(sh.name)}</span></div>
+      <div style="font-weight:700;margin:4px 0 8px">${esc(val(sh, c.row, 'C'))}</div>
+      <table class="sum"><thead><tr><th></th><th>This phone</th><th>Other phone</th></tr></thead><tbody>${rows}</tbody></table>
+      <div class="row" style="margin-top:10px"><button class="btn small" data-keep="${i}">Keep this phone</button><button class="btn primary small" data-use="${i}">Use other phone</button></div></div>`;
+  };
+  const m = main(`<div class="banner warn">${list.length} item${list.length === 1 ? '' : 's'} where the two phones gave different answers. Choose the right one for each. Until you choose, this phone's answer is used.</div>
+    ${list.map(card).join('')}
+    <button class="btn" id="keepAll">Keep this phone for all</button>
+    <button class="btn" id="useAll">Use other phone for all</button>`);
+  const resolve = async (idxs, useTheirs) => {
+    const cur = await getConflicts();
+    for (const i of idxs) {
+      const c = list[i];
+      if (useTheirs) { const sh = sheetBy(c.sheet); for (const [col, v] of Object.entries(c.theirs)) await setVal(sh, c.row, col, v); }
+    }
+    const gone = idxs.map(i => list[i]);
+    await setConflicts(cur.filter(c => !gone.some(g => g.sheet === c.sheet && g.row === c.row)));
+    mergeScreen();
+  };
+  m.querySelectorAll('[data-keep]').forEach(b => b.onclick = () => resolve([+b.dataset.keep], false));
+  m.querySelectorAll('[data-use]').forEach(b => b.onclick = () => resolve([+b.dataset.use], true));
+  $('#keepAll').onclick = async () => { if (await ask('Keep this phone\'s answer for every item listed?', 'Keep all')) resolve(list.map((_, i) => i), false); };
+  $('#useAll').onclick = async () => { if (await ask('Use the other phone\'s answer for every item listed?', 'Use all')) resolve(list.map((_, i) => i), true); };
 }
 
 /* ---------------- settings and help ---------------- */
@@ -1490,6 +1654,12 @@ function help() {
     <li>Use <b>Next ▶</b> at the bottom to move through the list with one thumb.</li>
     <li>Everything saves as you go. “Saved ✓” shows at the top.</li>
     <li>At the end of each walk tap <b>Export / Backup</b> and save the files.</li></ol></div>
+    <div class="card"><h3>Several phones on one checklist</h3><ol>
+    <li>Each person loads the same master Excel and records their part.</li>
+    <li>Each person taps <b>Export / Backup</b> and sends the backup zip to one person.</li>
+    <li>That person opens the same checklist and taps <b>Combine another phone's backup</b> on the home screen.</li>
+    <li>Blanks are filled from the other phone. Quantities are never added together. Where both phones answered differently, you choose which is right.</li>
+    <li>All photos are kept. A photo with the same name gets the next number (e.g. SO-001-3).</li></ol></div>
     <div class="card"><h3>Several projects</h3><ol>
     <li>Tap <b>Switch / add</b> at the top of the home screen.</li>
     <li>Tap <b>+ Add another checklist</b> and pick that project's Excel file. Each checklist keeps its own entries, photos and backups.</li>
@@ -1517,6 +1687,7 @@ route(/^\/export$/, exportScreen);
 route(/^\/settings$/, settings);
 route(/^\/help$/, help);
 route(/^\/projects$/, projects);
+route(/^\/merge$/, mergeScreen);
 
 /* ---------------- start ---------------- */
 $('#backBtn').onclick = () => {
