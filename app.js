@@ -1,6 +1,6 @@
 /* Take-over Checklist: offline phone app. All data stays in this phone's storage (IndexedDB). */
 'use strict';
-const APP_VERSION = '1.2.0';
+const APP_VERSION = '1.3.0';
 const NS = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
 const NS_R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
 const BAD_CONDITIONS = ['Missing', 'Not working', 'Poor'];
@@ -1202,6 +1202,104 @@ class SheetWriter {
     return s;
   }
 }
+/* ---------------- photos inside the Excel report ---------------- */
+const THUMB_H = 76, THUMB_MAXW = 110, THUMB_GAP = 4, THUMB_MAX_PER_ROW = 6, EMU = 9525;
+async function makeThumb(name) {
+  const rec = await dbGet('photos', name);
+  if (!rec || !rec.blob) return null;
+  const img = await loadImg(rec.blob);
+  const ratio = img.naturalWidth / img.naturalHeight || 1.33;
+  let h = THUMB_H, w = Math.round(h * ratio);
+  if (w > THUMB_MAXW) { w = THUMB_MAXW; h = Math.round(w / ratio); }
+  const cv = document.createElement('canvas'); cv.width = w * 2; cv.height = h * 2;
+  cv.getContext('2d').drawImage(img, 0, 0, cv.width, cv.height);
+  const blob = await new Promise(res => cv.toBlob(res, 'image/jpeg', 0.75));
+  return blob ? { w, h, data: await blob.arrayBuffer() } : null;
+}
+function xmlAttr(v) { return String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+function insertBeforeTail(xml, tag) {
+  // drawing must come after pageSetup/headerFooter etc. and before legacyDrawing, tableParts, extLst
+  const m = xml.match(/<(legacyDrawing|legacyDrawingHF|drawingHF|picture|oleObjects|controls|webPublishItems|tableParts|extLst)[\s>\/]/);
+  return m ? xml.slice(0, m.index) + tag + xml.slice(m.index) : xml.replace('</worksheet>', tag + '</worksheet>');
+}
+async function addPhotosToSheets(zip) {
+  const sheets = S.model.sheets.filter(s => ['area', 'meters', 'docs', 'new'].includes(s.kind));
+  let ct = await zip.file('[Content_Types].xml').async('string');
+  let drawN = 1, imgN = 1, any = false;
+  for (const sh of sheets) {
+    const byRow = new Map();
+    for (const p of S.photos.values()) if (p.sheet === sh.name) { if (!byRow.has(p.row)) byRow.set(p.row, []); byRow.get(p.row).push(p); }
+    const rows = Array.from(byRow.keys()).filter(r => rowsOf(sh).includes(r)).sort((a, b) => a - b);
+    if (!rows.length) continue;
+    let xml = await zip.file(sh.path).async('string');
+    if (/<drawing\s/.test(xml)) continue; // sheet already has pictures of its own: leave it alone
+    // the new column goes just right of the last used column
+    const used = Object.keys(sh.rawHeader || sh.header).concat(Object.values(sh.map || {}));
+    const colIdx = Math.max(...used.map(colNum)) + 1; // 1-based
+    const col = letter(colIdx);
+    const doc = parseXml(xml);
+    const w = new SheetWriter(doc, new Set());
+    if (sh.headerRow) {
+      w.set(col + sh.headerRow, 'Photos (click to enlarge)');
+      const prev = w.cell(letter(colIdx - 1) + sh.headerRow).getAttribute('s');
+      if (prev) w.cell(col + sh.headerRow).setAttribute('s', prev);
+    }
+    let pics = '', relsX = '', relId = 1, picId = 2, maxW = 0;
+    for (const r of rows) {
+      const list = byRow.get(r).sort((a, b) => a.n - b.n).slice(0, THUMB_MAX_PER_ROW);
+      let x = THUMB_GAP, rowH = 0;
+      for (const p of list) {
+        const t = await makeThumb(p.name);
+        if (!t) continue;
+        const media = `image_app${imgN++}.jpeg`;
+        zip.file('xl/media/' + media, t.data);
+        const rImg = 'rId' + relId++, rLink = 'rId' + relId++;
+        relsX += `<Relationship Id="${rImg}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/${media}"/>`;
+        relsX += `<Relationship Id="${rLink}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="photos/${xmlAttr(encodeURI(p.name))}" TargetMode="External"/>`;
+        const cx = t.w * EMU, cy = t.h * EMU, id = picId++;
+        pics += `<xdr:oneCellAnchor><xdr:from><xdr:col>${colIdx - 1}</xdr:col><xdr:colOff>${x * EMU}</xdr:colOff><xdr:row>${r - 1}</xdr:row><xdr:rowOff>${THUMB_GAP * EMU}</xdr:rowOff></xdr:from><xdr:ext cx="${cx}" cy="${cy}"/>`
+          + `<xdr:pic><xdr:nvPicPr><xdr:cNvPr id="${id}" name="${xmlAttr(p.name)}" descr="${xmlAttr(p.name)}"><a:hlinkClick r:id="${rLink}" tooltip="Open ${xmlAttr(p.name)}"/></xdr:cNvPr><xdr:cNvPicPr><a:picLocks noChangeAspect="1"/></xdr:cNvPicPr></xdr:nvPicPr>`
+          + `<xdr:blipFill><a:blip r:embed="${rImg}"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill>`
+          + `<xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr></xdr:pic><xdr:clientData/></xdr:oneCellAnchor>`;
+        x += t.w + THUMB_GAP; rowH = Math.max(rowH, t.h);
+      }
+      maxW = Math.max(maxW, x);
+      const re = w.row(r);
+      const needPt = Math.ceil((rowH + THUMB_GAP * 2) * 0.75);
+      const cur = parseFloat(re.getAttribute('ht') || '0');
+      if (cur < needPt) { re.setAttribute('ht', needPt); re.setAttribute('customHeight', '1'); }
+    }
+    if (!pics) continue;
+    any = true;
+    // column width (characters ≈ pixels / 7)
+    let cols = els(doc, 'cols')[0];
+    if (!cols) { cols = doc.createElementNS(NS, 'cols'); doc.documentElement.insertBefore(cols, els(doc, 'sheetData')[0]); }
+    const c = doc.createElementNS(NS, 'col');
+    c.setAttribute('min', colIdx); c.setAttribute('max', colIdx); c.setAttribute('width', Math.max(14, Math.ceil(maxW / 7) + 1)); c.setAttribute('customWidth', '1');
+    cols.appendChild(c);
+    while (zip.file(`xl/drawings/drawing${drawN}.xml`)) drawN++;
+    const dPath = `xl/drawings/drawing${drawN}.xml`;
+    zip.file(dPath, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="${NS_R}">${pics}</xdr:wsDr>`);
+    zip.file(`xl/drawings/_rels/drawing${drawN}.xml.rels`, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${relsX}</Relationships>`);
+    ct = ct.replace('</Types>', `<Override PartName="/${dPath}" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/></Types>`);
+    // link the drawing from the sheet
+    const relPath = sh.path.replace(/([^/]+)$/, '_rels/$1.rels');
+    let srels = zip.file(relPath) ? await zip.file(relPath).async('string') : `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>`;
+    let rid = 1; while (srels.includes(`Id="rIdPh${rid}"`)) rid++;
+    srels = srels.replace('</Relationships>', `<Relationship Id="rIdPh${rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing${drawN}.xml"/></Relationships>`);
+    zip.file(relPath, srels);
+    let out = w.xml();
+    if (!/xmlns:r=/.test(out.slice(0, out.indexOf('>', out.indexOf('<worksheet')) + 1))) out = out.replace('<worksheet', `<worksheet xmlns:r="${NS_R}"`);
+    out = insertBeforeTail(out, `<drawing r:id="rIdPh${rid}"/>`);
+    zip.file(sh.path, out);
+    drawN++;
+  }
+  if (any) {
+    if (!/Extension="jpeg"/i.test(ct)) ct = ct.replace('</Types>', '<Default Extension="jpeg" ContentType="image/jpeg"/></Types>');
+    zip.file('[Content_Types].xml', ct);
+  }
+}
+
 async function buildXlsx() {
   const buf = await dbGet('meta', 'master');
   if (!buf) throw new Error('The master Excel file is missing. Load it again in Settings.');
@@ -1279,7 +1377,9 @@ async function buildXlsx() {
   if (!/fullCalcOnLoad/.test(wbx)) {
     zip.file('xl/workbook.xml', /<calcPr/.test(wbx) ? wbx.replace(/<calcPr/, '<calcPr fullCalcOnLoad="1"') : wbx.replace('</workbook>', '<calcPr fullCalcOnLoad="1"/></workbook>'));
   }
+  if (S.photos.size) await addPhotosToSheets(zip);
   if (zip.file('xl/calcChain.xml')) zip.remove('xl/calcChain.xml');
+  for (const n of Object.keys(zip.files)) if (zip.files[n].dir) delete zip.files[n]; // folder entries are not needed in .xlsx
   return zip.generateAsync({ type: 'blob', compression: 'DEFLATE', mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
 }
 async function addLogSheet(zip) {
@@ -1360,6 +1460,7 @@ function exportScreen() {
     <div class="card"><p><b>What you get</b></p>
     <ol><li><b>Excel report</b>: the master checklist with your entries filled in, same layout. Initials and signature columns are left blank.</li>
     <li><b>Backup + photos (.zip)</b>: all photos named by item ref (e.g. SO-001-1.jpg), a copy of the Excel report, and a backup file that can restore everything on any phone.</li></ol>
+    <p>The Excel shows a small photo beside each item. <b>To open a photo full size by clicking it:</b> on a computer, right-click the backup zip, choose <b>Extract All</b>, then open the Excel inside the extracted folder (next to the <b>photos</b> folder).</p>
     <p class="muted">${S.photos.size} photos (${fmtSize(photoBytes)}). Large photo sets are split into parts of about 120 MB.</p></div>
     <button class="btn primary" id="go">Prepare report and backup</button>
     <div id="files"></div>
