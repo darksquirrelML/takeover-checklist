@@ -1,6 +1,6 @@
 /* Take-over Checklist: offline phone app. All data stays in this phone's storage (IndexedDB). */
 'use strict';
-const APP_VERSION = '1.3.0';
+const APP_VERSION = '1.4.0';
 const NS = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
 const NS_R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
 const BAD_CONDITIONS = ['Missing', 'Not working', 'Poor'];
@@ -577,10 +577,101 @@ function pickFile(accept, multiple = false) {
     inp.click();
   });
 }
+/* ---------------- updating the master file: carry entries over by item ref ---------------- */
+function planMigration(oldM, newM) {
+  const oldSheet = (n) => oldM.sheets.find(s => s.name === n);
+  const newSheet = (n) => newM.sheets.find(s => s.name === n);
+  const refOf = (sh, row, e) => String((e && e.f && e.f._added ? e.f.A : (sh.rows[row] || {}).A) || '').trim();
+  const taken = new Set(), rowMap = new Map(); // old key -> new key
+  const stats = { same: 0, moved: 0, kept: 0, noSheet: 0, newItems: 0 };
+  const newRefIndex = new Map();
+  for (const sh of newM.sheets) for (const r of sh.items) {
+    const ref = String((sh.rows[r] || {}).A || '').trim();
+    if (ref) { const k = sh.name + '|' + ref; if (!newRefIndex.has(k)) newRefIndex.set(k, r); }
+  }
+  const nextFree = new Map();
+  const freeRow = (nsh) => {
+    let r = nsh.spares.find(x => !taken.has(key(nsh.name, x)));
+    if (!r) { const n = Math.max(nsh.maxRow, nextFree.get(nsh.name) || 0) + 1; nextFree.set(nsh.name, n); r = n; }
+    taken.add(key(nsh.name, r)); return r;
+  };
+  const entries = Array.from(S.entries.values());
+  // first pass: items found by ref
+  const later = [];
+  for (const e of entries) {
+    const osh = oldSheet(e.sheet), nsh = newSheet(e.sheet);
+    if (!nsh || !osh) { rowMap.set(e.k, { k: e.k, row: e.row, sheet: e.sheet, f: e.f }); stats.noSheet++; continue; }
+    const ref = refOf(osh, e.row, e);
+    const nr = ref && (!e.f._added || e.f._orphan) ? newRefIndex.get(nsh.name + '|' + ref) : undefined;
+    if (nr !== undefined && !taken.has(key(nsh.name, nr))) {
+      taken.add(key(nsh.name, nr));
+      let f = e.f;
+      if (f._orphan) { // item is back in the file: drop the copied master text and the marker
+        f = Object.assign({}, f); for (const c of ['_added', '_orphan', 'A', 'B', 'C', 'D', 'G']) delete f[c];
+        f.M = String(f.M || '').replace(/\s?\[Not in updated checklist\]/, '');
+      }
+      rowMap.set(e.k, { k: key(nsh.name, nr), sheet: nsh.name, row: nr, f });
+      if (nr === e.row) stats.same++; else stats.moved++;
+    } else later.push(e);
+  }
+  // second pass: extra items, and items no longer in the new file, become extra rows (nothing is dropped)
+  for (const e of later) {
+    const osh = oldSheet(e.sheet), nsh = newSheet(e.sheet);
+    const f = Object.assign({}, e.f);
+    if (!f._added) {
+      const old = osh.rows[e.row] || {};
+      for (const c of ['A', 'B', 'C', 'D', 'G']) if (!(c in f) && !blank(old[c])) f[c] = old[c];
+      f._added = true; f._orphan = true;
+      f.M = (f.M ? f.M + ' ' : '') + '[Not in updated checklist]';
+      stats.kept++;
+    } else stats.newItems++;
+    const r = freeRow(nsh);
+    rowMap.set(e.k, { k: key(nsh.name, r), sheet: nsh.name, row: r, f });
+  }
+  return { rowMap, stats };
+}
+async function applyMigration(buf, model, plan) {
+  // keep everything needed to undo
+  const photoRows = Array.from(S.photos.values()).map(p => [p.name, p.sheet, p.row]);
+  await dbPut('meta', { at: Date.now(), master: await dbGet('meta', 'master'), model: S.model, entries: Array.from(S.entries.values()), photoRows, conflicts: await getConflicts() }, 'undo');
+  const newEntries = [];
+  for (const e of S.entries.values()) {
+    const m = plan.rowMap.get(e.k) || e;
+    newEntries.push({ k: m.k, sheet: m.sheet, row: m.row, f: m.f, updated: e.updated });
+  }
+  await dbClear('entries');
+  for (const e of newEntries) await dbPut('entries', e);
+  const byOld = new Map(); for (const [ok, m] of plan.rowMap) byOld.set(ok, m);
+  for (const p of Array.from(S.photos.values())) {
+    const m = byOld.get(key(p.sheet, p.row));
+    if (!m || (m.sheet === p.sheet && m.row === p.row)) continue;
+    const rec = await dbGet('photos', p.name);
+    if (rec) { rec.sheet = m.sheet; rec.row = m.row; await dbPut('photos', rec); }
+  }
+  const conf = (await getConflicts()).map(c => { const m = byOld.get(key(c.sheet, c.row)); return m ? Object.assign({}, c, { sheet: m.sheet, row: m.row }) : c; });
+  await setConflicts(conf);
+  await dbPut('meta', buf, 'master');
+  await dbPut('meta', model, 'model');
+  await loadState();
+  await bumpChanges();
+}
+async function undoMigration() {
+  const u = await dbGet('meta', 'undo');
+  if (!u) return;
+  if (!(await ask(`Go back to the checklist file used before ${esc(fmtStamp(new Date(u.at)))}? Entries made since then are kept but moved back by item ref.`, 'Go back'))) return;
+  // re-plan from the current file back to the old one, so newer entries are not lost
+  const plan = planMigration(S.model, u.model);
+  const keepUndo = u;
+  await applyMigration(u.master, u.model, plan);
+  await dbDel('meta', 'undo'); void keepUndo;
+  toast('Back on the earlier checklist file.', 4000);
+  go('/'); render();
+}
+
 async function importMaster(asNew) {
   const [f] = await pickFile('.xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
   if (!f) return;
-  if (!asNew && S.model && !(await ask('Replace the master file of this checklist? Your entries are kept and matched by sheet and row. To start a different project, use “Add another checklist” instead.', 'Replace'))) return;
+
   toast('Reading the Excel file…');
   const prev = regCurrent().id;
   let created = null;
@@ -589,6 +680,21 @@ async function importMaster(asNew) {
     const model = await parseMaster(buf);
     if (!model.sheets.some(s => s.kind === 'area')) throw new Error('No checklist sheet found. A sheet needs a header row with an Item or Description column.');
     model.fileName = f.name;
+    if (!asNew && S.model) { // updated version of the same checklist: carry entries over by item ref
+      const plan = planMigration(S.model, model);
+      const st = plan.stats;
+      const ok = await ask(`<b>Update this checklist to “${esc(f.name)}”?</b><br><br>Nothing is deleted. Entries and photos are matched by item ref (e.g. SO-014):<ul>
+        <li>${st.same + st.moved} item${st.same + st.moved === 1 ? '' : 's'} with entries found in the new file${st.moved ? ` (${st.moved} moved to a new row)` : ''}</li>
+        ${st.newItems ? `<li>${st.newItems} item(s) you added yourself: kept</li>` : ''}
+        ${st.kept ? `<li class="redtxt">${st.kept} item(s) with entries are not in the new file: kept as extra items marked “Not in updated checklist”</li>` : ''}
+        ${st.noSheet ? `<li class="redtxt">${st.noSheet} entr(ies) on a sheet that is missing from the new file: kept in backups, not shown</li>` : ''}
+        </ul>You can go back to the old file in Settings.`, 'Update');
+      if (!ok) return;
+      await applyMigration(buf, model, plan);
+      toast('Checklist updated. Your entries and photos are kept.', 4000);
+      go('/'); render();
+      return;
+    }
     if (asNew && S.model) { created = newProject(); await switchProject(created.id); }
     await dbPut('meta', buf, 'master');
     await dbPut('meta', model, 'model');
@@ -1705,13 +1811,15 @@ async function settings() {
     ${persisted ? '' : '<button class="btn" id="persist">Ask the phone to keep this data</button><p class="muted">Installing the app on the home screen helps. Even so, make a backup after each walk.</p>'}
     <p><b>Master file:</b> ${esc(S.model ? S.model.fileName : 'not loaded')}</p></div>
     <a class="btn" href="#/projects">Switch or add a checklist</a>
-    <button class="btn" id="imp">${S.model ? 'Replace the master file of this checklist' : 'Load master checklist (Excel)'}</button>
+    <button class="btn" id="imp">${S.model ? 'Update to a new version of this checklist (Excel)' : 'Load master checklist (Excel)'}</button>
+    <div id="undoBox"></div>
     <button class="btn" id="rest">Restore from a backup</button>
     <button class="btn redfill" id="wipe" ${S.model ? '' : 'disabled'}>Delete this checklist from the phone</button>
     <p class="muted">App version ${APP_VERSION}. Nothing is sent over the internet. The app only downloads its own files once, so it can open with no signal.</p>`);
   const p = $('#persist'); if (p) p.onclick = async () => { const ok = navigator.storage && navigator.storage.persist ? await navigator.storage.persist() : false; toast(ok ? 'Done: the phone will keep this data.' : 'The phone said no. Install the app on the home screen, then try again.', 4000); settings(); };
   $('#imp').onclick = () => importMaster(false);
   $('#rest').onclick = restoreBackup;
+  dbGet('meta', 'undo').then(u => { if (u && $('#undoBox')) { $('#undoBox').innerHTML = `<button class="btn" id="undo">Go back to the earlier checklist file</button>`; $('#undo').onclick = undoMigration; } });
   $('#wipe').onclick = () => modal(`<p style="font-size:19px;font-weight:600">This deletes every entry and photo of “${esc(projectTitle(regCurrent(), S.model))}” from this phone. Other checklists are not touched. Make a backup first.</p><p>Type DELETE to confirm:</p><input id="conf" autocomplete="off"><div style="height:10px"></div><button class="btn redfill" id="ok">Delete everything</button><button class="btn" id="no">Cancel</button>`, (mm, close) => {
     $('#no', mm).onclick = close;
     $('#ok', mm).onclick = async () => {

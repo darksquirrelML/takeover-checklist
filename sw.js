@@ -1,5 +1,5 @@
 /* Offline cache for the app's own files. No data is sent anywhere. */
-const CACHE = 'takeover-v1.3.0';
+const CACHE = 'takeover-v1.4.0';
 const FILES = ['./', 'index.html', 'app.js', 'vendor/jszip.min.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png'];
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES)).then(() => self.skipWaiting()));
