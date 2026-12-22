@@ -1,6 +1,6 @@
 /* Take-over Checklist: offline phone app. All data stays in this phone's storage (IndexedDB). */
 'use strict';
-const APP_VERSION = '1.4.0';
+const APP_VERSION = '1.4.1';
 const NS = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
 const NS_R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
 const BAD_CONDITIONS = ['Missing', 'Not working', 'Poor'];
